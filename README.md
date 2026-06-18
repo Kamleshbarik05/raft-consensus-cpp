@@ -4,7 +4,7 @@ A robust, multi-threaded implementation of the **Raft Consensus Algorithm** in m
 
 ---
 
-## 🚀 Advanced Features (FAANG-Grade Optimizations)
+##  Advanced Features 
 
 To go beyond the standard paper specification, this implementation includes:
 1.  **Read Index Optimization (Linearizable Reads)**: Bypasses the expensive log-replication write path for read queries. The leader issues low-cost heartbeat exchanges to confirm its active leadership in real-time, waiting until the local state machine catches up to the `commitIndex` before serving reads.
@@ -14,7 +14,7 @@ To go beyond the standard paper specification, this implementation includes:
 
 ---
 
-## 🛠️ System Architecture
+##  System Architecture
 
 ```
                  +-----------------------------------+
@@ -39,7 +39,7 @@ To go beyond the standard paper specification, this implementation includes:
 
 ---
 
-## 🧪 Invariant Validation Suite
+##  Invariant Validation Suite
 
 The engine includes an automated assertion-testing suite verifying the mathematical safety proofs of the Raft consensus protocol:
 
@@ -50,7 +50,7 @@ The engine includes an automated assertion-testing suite verifying the mathemati
 
 ---
 
-## 📦 How to Build and Run Locally
+##  How to Build and Run Locally
 
 ### Prerequisites
 *   A C++ compiler supporting **C++17** (MSVC 2017+, GCC 7+, or Clang 5+)
@@ -80,7 +80,7 @@ The engine includes an automated assertion-testing suite verifying the mathemati
 
 ---
 
-## 📊 Sample Output (Test Suite Run)
+##  Sample Output (Test Suite Run)
 
 ```text
 ===========================================
