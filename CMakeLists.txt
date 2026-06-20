@@ -28,3 +28,13 @@ set(SOURCES
 # Create the main executable and link it with the thread library
 add_executable(raft_engine ${SOURCES})
 target_link_libraries(raft_engine PRIVATE Threads::Threads)
+
+# Create the benchmark executable and link it with the thread library
+set(BENCHMARK_SOURCES
+    src/raft_benchmark.cpp
+    src/network_router.cpp
+    src/raft_node.cpp
+)
+add_executable(raft_benchmark ${BENCHMARK_SOURCES})
+target_link_libraries(raft_benchmark PRIVATE Threads::Threads)
+
