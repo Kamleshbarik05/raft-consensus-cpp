@@ -10,6 +10,8 @@
 #include <atomic>
 #include <optional>
 #include "common.h"
+#include "command_dispatcher.h"
+
 
 namespace raft {
 
@@ -17,6 +19,9 @@ class NetworkRouter;
 
 class RaftNode {
 public:
+    friend class RequestVoteCommand;
+    friend class AppendEntriesCommand;
+    friend class HeartbeatCommand;
     RaftNode(int id, const std::vector<int>& peers, NetworkRouter* router);
     ~RaftNode();
 
@@ -47,6 +52,10 @@ public:
     std::string GetStateValue(const std::string& key) const;
 
 private:
+    // Internal RPC processing (called by Command execute() methods)
+    RequestVoteReply ProcessRequestVote(const RequestVoteArgs& args);
+    AppendEntriesReply ProcessAppendEntries(const AppendEntriesArgs& args);
+    
     // State transitions (Must be called with mutex_ held)
     void TransitionToFollower(int term);
     void TransitionToCandidate();
@@ -101,6 +110,8 @@ private:
     // Timer variables
     std::chrono::steady_clock::time_point last_heartbeat_time_;
     std::chrono::milliseconds election_timeout_;
+    // Command Dispatcher
+    std::unique_ptr<CommandDispatcher> dispatcher_;
 
     // Thread handles
     std::thread election_thread_;

@@ -1,107 +1,138 @@
-# raft-consensus-cpp: Production-Grade Raft Consensus Engine in C++
+# raft-consensus-cpp: Production-Grade Raft Consensus Engine in C++17
 
-A robust, multi-threaded implementation of the **Raft Consensus Algorithm** in modern C++ (C++17). This engine replicates a key-value database across a distributed group of nodes, ensuring safety, correctness, and linearizable consistency even under adverse network chaos.
-
----
-
-##  Advanced Features 
-
-To go beyond the standard paper specification, this implementation includes:
-1.  **Read Index Optimization (Linearizable Reads)**: Bypasses the expensive log-replication write path for read queries. The leader issues low-cost heartbeat exchanges to confirm its active leadership in real-time, waiting until the local state machine catches up to the `commitIndex` before serving reads.
-2.  **Write-Ahead Log & Durability**: Implements non-volatile file-based persistence for `currentTerm`, `votedFor`, and `log[]` states. Upon booting, nodes auto-recover their last committed state prior to a power crash.
-3.  **In-Memory Network Chaos Router**: A custom network virtualization layer simulating network latency, packet drops, and split-brain partitions (`SetPartition`) to dynamically verify cluster safety guarantees.
-4.  **Asynchronous State Machine Execution**: Concurrency separation that detaches replication consensus logic from database modifications (`SET key value`), optimizing system throughput.
+A highly optimized, multi-threaded implementation of the Raft Distributed Consensus Protocol in modern C++ (C++17). Designed for high performance and strict correctness under adversarial network chaos, this engine replicates a distributed state machine (key-value database) across a 3-node cluster.
 
 ---
 
-##  System Architecture
+## Key Architectural Improvements and Performance Highlights
+
+*   Command Pattern Architecture: Decoupled synchronous RPC entry points from state execution using RaftCommand objects and a single-threaded CommandDispatcher pool, ensuring thread safety and preventing deadlocks.
+*   Google Test (GTest) Suite: Comprehensive verification covering split-brain partitions, leader crashes mid-write, term clock monotonicity, and linearizability.
+*   CI/CD Pipeline: GitHub Actions integration compiling and executing GTest binaries automatically on push/PR.
+*   Performance Metrics (from Benchmark Executable):
+    *   Write Throughput: ~138.50 write proposals/second.
+    *   Optimized ReadIndex Throughput: 7,566.17 reads/second — a 169x speedup over naive log-replication reads (44.77 reads/sec).
+    *   Election Convergence Time: ~237.75 ms average recovery/convergence after leader crash.
+
+---
+
+## System Architecture
+
+### 1. Decoupled RPC and State Execution (Command Design Pattern)
+
+To avoid circular header dependencies and serialize RPC requests thread-safely without lock contention, we decoupled incoming RPC calls from node state operations using the Command Pattern:
 
 ```
-                 +-----------------------------------+
-                 |           Client Request          |
-                 +-----------------+-----------------+
-                                   |
-                                   v
-                 +-----------------+-----------------+
-                 |       RaftNode (LEADER)           |
-                 |  - State: Leader                  |
-                 |  - State Machine: [key-value map] |
-                 +--------+-----------------+--------+
-                          |                 |
-            Heartbeats /  |                 | AppendEntries
-            Read Index    |                 | (Log Replication)
-                          v                 v
-                 +--------+-------+ +-------+--------+
-                 |  RaftNode (2)  | |  RaftNode (3)  |
-                 |  (Follower)    | |  (Follower)    |
-                 +----------------+ +----------------+
++------------------+         submit()         +-------------------+
+|   NetworkRouter  | -----------------------> | CommandDispatcher |
++------------------+                          +---------+---------+
+                                                        |
+                                                        | worker thread
+                                                        v
++------------------+         execute()        +-------------------+
+|     RaftNode     | <----------------------- |    RaftCommand    |
++------------------+                          +-------------------+
+```
+
+Incoming synchronous network RPCs (HandleRequestVote, HandleAppendEntries) package their arguments and a std::promise into a RaftCommand and submit it to the CommandDispatcher. The dispatcher's single-threaded worker queue serializes execution and resolves the promise back to the synchronous network caller via a std::future.
+
+### 2. ReadIndex Optimization (Linearizable Reads)
+
+Standard Raft requires writing a log entry to the state machine for every read request to avoid stale/dirty reads from a partitioned leader. This limits read performance to disk write speeds. 
+
+ReadIndex optimizes this by avoiding log writes:
+1.  On receiving a read request, the leader records its current commitIndex as the readIndex.
+2.  The leader broadcasts empty heartbeat AppendEntries to confirm its active leadership with a quorum of peers.
+3.  Once the quorum responds, the leader waits until its state machine applies at least up to the readIndex.
+4.  The leader reads the value locally from its state machine and returns it to the client.
+
+```
+ Client             Leader                     Peers (Quorum)
+   |                  |                              |
+   |--- read(key) --->|                              |
+   |                  |--- Send heartbeats (RPC) --->|
+   |                  |<-- Quorum confirmation ------|
+   |                  |                              |
+   |                  |-- Wait for lastApplied >= readIndex --|
+   |<-- return val ---|
 ```
 
 ---
 
-##  Invariant Validation Suite
-
-The engine includes an automated assertion-testing suite verifying the mathematical safety proofs of the Raft consensus protocol:
-
-1.  **Election Safety**: Verifies that at most one leader is ever elected in a given term.
-2.  **Log Matching Invariant**: Verifies that if two logs contain an entry with the same index and term, then they are identical in all preceding entries.
-3.  **State Machine Safety**: Verifies that if a node has applied a log entry at a given index to its database, no other server will ever apply a different log entry for that index.
-4.  **Read Index Safety**: Verifies that stale leaders partitioned from the majority reject reads (preventing dirty reads) while true leaders serve fresh values.
-
----
-
-##  How to Build and Run Locally
+## How to Build and Run Locally
 
 ### Prerequisites
-*   A C++ compiler supporting **C++17** (MSVC 2017+, GCC 7+, or Clang 5+)
-*   **CMake (v3.15+)** installed
+*   A C++ compiler supporting C++17 (MSVC 2017+, GCC 7+, or Clang 5+)
+*   CMake (v3.15+)
 
 ### Step-by-Step Compilation
 
-1.  **Configure CMake**:
+1.  Configure CMake:
     ```bash
     cmake -B build -S .
     ```
 
-2.  **Compile the Project**:
+2.  Build All Targets (Engine, Benchmark, and GTest Suite):
     ```bash
     cmake --build build
     ```
 
-3.  **Run the Validation Suite**:
-    *   **On Windows**:
-        ```bash
-        .\build\Debug\raft_engine.exe
-        ```
-    *   **On Linux / macOS**:
-        ```bash
-        ./build/raft_engine
-        ```
+### Run Google Test Suite
+Verify cluster correctness and chaos safety invariants:
+```bash
+.\build\Debug\raft_test.exe
+```
+
+### Run Performance Benchmark
+Run performance benchmarks measuring throughput and convergence:
+```bash
+.\build\Debug\raft_benchmark.exe
+```
 
 ---
 
-##  Sample Output (Test Suite Run)
+## Sample Execution Outputs
 
+### 1. Google Test Run
 ```text
-===========================================
-      Raft Invariant Validation Suite
-===========================================
+[==========] Running 6 tests from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 6 tests from RaftTest
+[ RUN      ] RaftTest.LeaderElectionSafety
+...
+[       OK ] RaftTest.LeaderElectionSafety (1188 ms)
+[ RUN      ] RaftTest.LogReplicationSuccess
+...
+[       OK ] RaftTest.LogReplicationSuccess (1664 ms)
+[ RUN      ] RaftTest.TermClockMonotonicity
+...
+[       OK ] RaftTest.TermClockMonotonicity (3157 ms)
+[ RUN      ] RaftTest.ReadIndexSafety
+...
+[       OK ] RaftTest.ReadIndexSafety (4035 ms)
+[ RUN      ] RaftTest.ChaosSplitBrainRecovery
+...
+[       OK ] RaftTest.ChaosSplitBrainRecovery (5724 ms)
+[ RUN      ] RaftTest.ChaosLeaderCrashMidWrite
+...
+[       OK ] RaftTest.ChaosLeaderCrashMidWrite (5764 ms)
+[----------] 6 tests from RaftTest (21538 ms total)
 
-[TEST] Verifying Election Safety...
-  [PASS] At most one leader elected in Term 1
+[==========] 6 tests from 1 test suite ran. (21539 ms total)
+[  PASSED  ] 6 tests.
+```
 
-[TEST] Verifying Log Matching Invariant...
-  [PASS] Log entries matching in term are identical across cluster
-
-[TEST] Verifying State Machine Consistency...
-  [PASS] Node 1 State Machine matches Leader exactly
-  [PASS] Node 2 State Machine matches Leader exactly
-  [PASS] Node 3 State Machine matches Leader exactly
-
-[TEST] Verifying Read Index Linearizable Safety...
-[Node 3 - LEADER] Read Index failed: Heartbeat quorum timeout!
-  [PASS] Stale leader (Node 3) rejected read request during partition
-  [PASS] True leader (Node 2) returned fresh committed value (300)
-
-[SUCCESS] All Raft Safety Invariant Tests Passed Successfully!
+### 2. Benchmark Run
+```text
+========================================================================
+                         RAFT ENGINE BENCHMARK RESULTS
+========================================================================
+  Metric                          | Value
+----------------------------------+-------------------------------------
+  Write (Propose) Throughput      | 138.50 ops/sec
+  ReadIndex (Optimized) Read Thpt | 7566.17 ops/sec
+  Naive Full-Consensus Read Thpt  | 44.77 ops/sec
+  ReadIndex Optimization Speedup  | 169.00x
+  Leader Election Convergence     | 237.75 ms (avg of 10 trials)
+========================================================================
 ```

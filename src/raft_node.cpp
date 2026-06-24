@@ -13,7 +13,7 @@ namespace raft {
 RaftNode::RaftNode(int id, const std::vector<int>& peers, NetworkRouter* router)
     : id_(id), peers_(peers), router_(router), running_(false),
       current_term_(0), voted_for_(-1), commit_index_(0), last_applied_(0),
-      state_(NodeState::Follower) {
+      state_(NodeState::Follower), dispatcher_(std::make_unique<CommandDispatcher>(1)) {
     
     // Add a dummy entry at log index 0 so that logs are 1-indexed (matches the paper!)
     log_.push_back({0, "DUMMY"});
@@ -448,7 +448,40 @@ void RaftNode::ReadPersist() {
     }
 }
 
+// --- Command execution implementation ---
+void RequestVoteCommand::execute() {
+    promise_.set_value(receiver_->ProcessRequestVote(args_));
+}
+
+void AppendEntriesCommand::execute() {
+    promise_.set_value(receiver_->ProcessAppendEntries(args_));
+}
+
+void HeartbeatCommand::execute() {
+    promise_.set_value(receiver_->ProcessAppendEntries(args_));
+}
+
+// --- Synchronous RPC Handlers (Redirection via Command Dispatcher) ---
 RequestVoteReply RaftNode::HandleRequestVote(const RequestVoteArgs& args) {
+    std::promise<RequestVoteReply> promise;
+    std::future<RequestVoteReply> future = promise.get_future();
+    dispatcher_->Submit(std::make_unique<RequestVoteCommand>(this, args, std::move(promise)));
+    return future.get();
+}
+
+AppendEntriesReply RaftNode::HandleAppendEntries(const AppendEntriesArgs& args) {
+    std::promise<AppendEntriesReply> promise;
+    std::future<AppendEntriesReply> future = promise.get_future();
+    if (args.entries.empty()) {
+        dispatcher_->Submit(std::make_unique<HeartbeatCommand>(this, args, std::move(promise)));
+    } else {
+        dispatcher_->Submit(std::make_unique<AppendEntriesCommand>(this, args, std::move(promise)));
+    }
+    return future.get();
+}
+
+// --- Internal RPC processing ---
+RequestVoteReply RaftNode::ProcessRequestVote(const RequestVoteArgs& args) {
     std::lock_guard<std::mutex> lock(mutex_);
     RequestVoteReply reply;
     reply.voteGranted = false;
@@ -484,7 +517,7 @@ RequestVoteReply RaftNode::HandleRequestVote(const RequestVoteArgs& args) {
     return reply;
 }
 
-AppendEntriesReply RaftNode::HandleAppendEntries(const AppendEntriesArgs& args) {
+AppendEntriesReply RaftNode::ProcessAppendEntries(const AppendEntriesArgs& args) {
     std::lock_guard<std::mutex> lock(mutex_);
     AppendEntriesReply reply;
     reply.success = false;
@@ -549,4 +582,4 @@ AppendEntriesReply RaftNode::HandleAppendEntries(const AppendEntriesArgs& args) 
     return reply;
 }
 
-} // namespace raft
+} //namespace raft
