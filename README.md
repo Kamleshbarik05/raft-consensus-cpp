@@ -1,5 +1,7 @@
 # raft-consensus-cpp: Production-Grade Raft Consensus Engine in C++17
 
+[![CI](https://github.com/Kamleshbarik05/raft-consensus-cpp/actions/workflows/ci.yml/badge.svg)](https://github.com/Kamleshbarik05/raft-consensus-cpp/actions/workflows/ci.yml)
+
 A highly optimized, multi-threaded implementation of the Raft Distributed Consensus Protocol in modern C++ (C++17). Designed for high performance and strict correctness under adversarial network chaos, this engine replicates a distributed state machine (key-value database) across a 3-node cluster.
 
 ---
