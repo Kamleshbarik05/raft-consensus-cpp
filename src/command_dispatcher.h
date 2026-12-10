@@ -13,31 +13,51 @@ namespace raft {
 
 class CommandDispatcher {
 public:
-    CommandDispatcher(size_t num_threads = 1) : stop_(false) {
-        for (size_t i = 0; i < num_threads; ++i) {
+    explicit CommandDispatcher(size_t num_threads = 1)
+        : num_threads_(num_threads > 0 ? num_threads : 1), stop_(false) {
+        Start();
+    }
+
+    ~CommandDispatcher() {
+        Stop();
+    }
+
+    void Start() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!workers_.empty()) {
+            return;
+        }
+        stop_ = false;
+        for (size_t i = 0; i < num_threads_; ++i) {
             workers_.emplace_back(&CommandDispatcher::WorkerThread, this);
         }
     }
 
-    ~CommandDispatcher() {
+    void Stop() {
+        std::vector<std::thread> to_join;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             stop_ = true;
+            to_join.swap(workers_);
         }
         cv_.notify_all();
-        for (std::thread& worker : workers_) {
+        for (std::thread& worker : to_join) {
             if (worker.joinable()) {
                 worker.join();
             }
         }
     }
 
-    void Submit(std::unique_ptr<RaftCommand> cmd) {
+    bool Submit(std::unique_ptr<RaftCommand> cmd) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            if (stop_) {
+                return false;
+            }
             queue_.push(std::move(cmd));
         }
         cv_.notify_one();
+        return true;
     }
 
 private:
@@ -59,6 +79,7 @@ private:
         }
     }
 
+    size_t num_threads_;
     std::queue<std::unique_ptr<RaftCommand>> queue_;
     std::mutex mutex_;
     std::condition_variable cv_;

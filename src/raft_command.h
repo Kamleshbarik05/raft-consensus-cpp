@@ -2,7 +2,9 @@
 #pragma once
 
 #include "common.h"
+#include <functional>
 #include <future>
+#include <utility>
 
 namespace raft {
 
@@ -55,6 +57,22 @@ private:
     RaftNode* receiver_;
     AppendEntriesArgs args_;
     std::promise<AppendEntriesReply> promise_;
+};
+
+// Outbound RPC Command executed by outbound RPC worker thread pool
+class OutboundRpcCommand : public RaftCommand {
+public:
+    explicit OutboundRpcCommand(std::function<void()> task)
+        : task_(std::move(task)) {}
+
+    void execute() override {
+        if (task_) {
+            task_();
+        }
+    }
+
+private:
+    std::function<void()> task_;
 };
 
 } // namespace raft
