@@ -152,8 +152,8 @@ std::chrono::milliseconds RaftNode::ComputeBackoffWithJitter(int attempt, const 
     if (cfg.base_backoff.count() <= 0 || cfg.max_backoff.count() <= 0) {
         return std::chrono::milliseconds(0);
     }
-    long long exp_ms = cfg.base_backoff.count() * (1LL << std::min(attempt, 10));
-    exp_ms = std::min(exp_ms, cfg.max_backoff.count());
+    long long exp_ms = static_cast<long long>(cfg.base_backoff.count()) * (1LL << std::min(attempt, 10));
+    exp_ms = std::min(exp_ms, static_cast<long long>(cfg.max_backoff.count()));
     long long half_ms = std::max(1LL, exp_ms / 2);
     if (half_ms >= exp_ms) {
         return std::chrono::milliseconds(exp_ms);
