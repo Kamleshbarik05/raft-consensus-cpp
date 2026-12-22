@@ -589,6 +589,12 @@ void RaftNode::TransitionToLeader() {
             bit->second->Reset();
         }
     }
+
+    // Append a no-op entry in the new term (Raft Section 5.4.2 / Section 8) so
+    // any previously replicated entries from older terms are committed once quorum
+    // acknowledges this term's entry.
+    log_.push_back({current_term_, "NOOP"});
+    Persist();
 }
 
 void RaftNode::ResetElectionTimeout() {
@@ -808,7 +814,9 @@ void RaftNode::RunApplyLoop() {
                 last_applied_++;
                 const auto& cmd = log_[last_applied_].command;
 
-                if (cmd.rfind("SET ", 0) == 0) {
+                if (cmd == "NOOP") {
+                    // Raft Section 5.4.2 leader no-op barrier; no KV mutation.
+                } else if (cmd.rfind("SET ", 0) == 0) {
                     size_t first_space = cmd.find(' ');
                     size_t second_space = cmd.find(' ', first_space + 1);
                     if (first_space != std::string::npos && second_space != std::string::npos) {

@@ -107,7 +107,7 @@ Run default benchmark or targeted reproducible workloads:
 
 ### Windows Performance Analyzer / ETW
 
-The engine includes lightweight **Windows TraceLogging (ETW)** instrumentation (`RaftConsensusEngine`, GUID `{7A3B9C4E-2D1F-4E8A-9C5B-6D4E2F1A8B30}`, zero-cost no-op on Linux) alongside **Windows Performance Recorder (WPR)** automation scripts in [scripts/windows/](file:///d:/Raft_project/scripts/windows/) and a custom WPR profile in [benchmarks/windows/raft-etw.wprp](file:///d:/Raft_project/benchmarks/windows/raft-etw.wprp).
+The engine includes lightweight **Windows TraceLogging (ETW)** instrumentation (`RaftConsensusEngine`, GUID `{7A3B9C4E-2D1F-4E8A-9C5B-6D4E2F1A8B30}`, zero-cost no-op on Linux) alongside **Windows Performance Recorder (WPR)** automation scripts in [scripts/windows/](scripts/windows/) and a custom WPR profile in [benchmarks/windows/raft-etw.wprp](benchmarks/windows/raft-etw.wprp).
 
 #### Automated Profiling Workflow (Administrator PowerShell)
 ```powershell
@@ -128,7 +128,7 @@ wpr -start GeneralProfile -start FileIO -start .\benchmarks\windows\raft-etw.wpr
 wpr -stop raft-performance.etl
 ```
 
-Open the resulting `.etl` trace in **Windows Performance Analyzer (WPA)** (`wpa raft-performance.etl`) to inspect CPU (Precise & Sampled), Disk I/O, File I/O, Memory Working Set, and `RaftConsensusEngine` events under **System Activity -> Generic Events**. See [docs/windows-performance-profiling.md](file:///d:/Raft_project/docs/windows-performance-profiling.md) for the complete guide.
+Open the resulting `.etl` trace in **Windows Performance Analyzer (WPA)** (`wpa raft-performance.etl`) to inspect CPU (Precise & Sampled), Disk I/O, File I/O, Memory Working Set, and `RaftConsensusEngine` events under **System Activity -> Generic Events**. See [docs/windows-performance-profiling.md](docs/windows-performance-profiling.md) for the complete guide.
 
 #### Skills: Windows Performance Analyzer / ETW
 - **Build & Profile on Windows**: Build multi-config (`Release` / `Debug`) C++17 Raft targets with MSVC/CMake and automate reproducible multi-node workloads (3-node, 5-node, election, heartbeat, replication, concurrent clients, follower failure/recovery).

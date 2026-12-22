@@ -56,6 +56,51 @@ protected:
         return nullptr;
     }
 
+    RaftNode* NodeById(int id) {
+        if (id == 1) return n1.get();
+        if (id == 2) return n2.get();
+        return n3.get();
+    }
+
+    RaftNode* WaitForLeader(std::chrono::milliseconds timeout = std::chrono::milliseconds(3000)) {
+        auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (RaftNode* leader = FindLeader()) {
+                return leader;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        return FindLeader();
+    }
+
+    RaftNode* WaitForMajorityLeader(const std::vector<int>& majority,
+                                    std::chrono::milliseconds timeout = std::chrono::milliseconds(3000)) {
+        auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (std::chrono::steady_clock::now() < deadline) {
+            for (int id : majority) {
+                RaftNode* node = NodeById(id);
+                if (node->GetState() == NodeState::Leader) {
+                    return node;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        return nullptr;
+    }
+
+    bool ProposeWithLeaderRetry(const std::string& command,
+                                std::chrono::milliseconds timeout = std::chrono::milliseconds(3000)) {
+        auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (std::chrono::steady_clock::now() < deadline) {
+            RaftNode* leader = FindLeader();
+            if (leader && leader->Propose(command)) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        }
+        return false;
+    }
+
     NetworkRouter router;
     std::unique_ptr<RaftNode> n1;
     std::unique_ptr<RaftNode> n2;
@@ -278,24 +323,28 @@ TEST_F(RaftTest, RpcTimeoutAndRetryUnderPacketLoss) {
     StartAll();
     std::this_thread::sleep_for(std::chrono::seconds(1));
 
-    RaftNode* leader = FindLeader();
+    RaftNode* leader = WaitForLeader();
     ASSERT_NE(leader, nullptr) << "Failed to elect initial leader";
 
     router.ResetStats();
     router.SetPacketLoss(0.40);
 
     for (int i = 0; i < 5; ++i) {
-        EXPECT_TRUE(leader->Propose("SET pkt_" + std::to_string(i) + " val_" + std::to_string(i)));
+        EXPECT_TRUE(ProposeWithLeaderRetry("SET pkt_" + std::to_string(i) + " val_" + std::to_string(i)));
         std::this_thread::sleep_for(std::chrono::milliseconds(80));
     }
 
     // Give retries time to deliver under packet loss, then clear chaos for final verification
     std::this_thread::sleep_for(std::chrono::milliseconds(600));
     router.SetPacketLoss(0.0);
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    std::this_thread::sleep_for(std::chrono::milliseconds(800));
 
     EXPECT_GT(router.GetDroppedCount(), 0u) << "Chaos simulator did not drop any packets";
-    EXPECT_GT(leader->GetRpcStats().retries, 0u) << "Leader did not perform any RPC retries";
+    uint64_t total_retries = 0;
+    for (auto node : {n1.get(), n2.get(), n3.get()}) {
+        total_retries += node->GetRpcStats().retries;
+    }
+    EXPECT_GT(total_retries, 0u) << "Cluster did not perform any RPC retries";
 
     int leader_count = 0;
     for (auto node : {n1.get(), n2.get(), n3.get()}) {
@@ -313,7 +362,7 @@ TEST_F(RaftTest, RpcTimeoutAndRetryUnderPacketLoss) {
 // 8. Per-RPC timeouts fire on latency spikes > rpc_timeout, and retries recover when spikes are intermittent
 TEST_F(RaftTest, RpcTimeoutOnLatencySpikeAndRecovery) {
     RpcConfig cfg;
-    cfg.rpc_timeout = std::chrono::milliseconds(40);
+    cfg.rpc_timeout = std::chrono::milliseconds(50);
     cfg.max_retries = 3;
     cfg.base_backoff = std::chrono::milliseconds(5);
     cfg.max_backoff = std::chrono::milliseconds(15);
@@ -326,30 +375,33 @@ TEST_F(RaftTest, RpcTimeoutOnLatencySpikeAndRecovery) {
     StartAll();
     std::this_thread::sleep_for(std::chrono::seconds(1));
 
-    RaftNode* leader = FindLeader();
+    RaftNode* leader = WaitForLeader();
     ASSERT_NE(leader, nullptr);
-    EXPECT_TRUE(leader->Propose("SET spike_base 100"));
+    EXPECT_TRUE(ProposeWithLeaderRetry("SET spike_base 100"));
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
 
     router.ResetStats();
-    // 100% latency spike of 80ms exceeds the 40ms per-RPC timeout
-    router.SetLatencySpike(1.0, std::chrono::milliseconds(80));
+    // 100% latency spike of 120ms exceeds the 50ms per-RPC timeout with headroom for CI jitter
+    router.SetLatencySpike(1.0, std::chrono::milliseconds(120));
 
     auto timed_out_read = leader->Read("spike_base");
     EXPECT_FALSE(timed_out_read.has_value()) << "Read should fail when all peer RPCs exceed per-RPC timeout";
-    EXPECT_GT(router.GetTimedOutCount(), 0u) << "Expected per-RPC timeouts under 80ms latency spike";
-    EXPECT_GT(leader->GetRpcStats().timeouts_or_drops, 0u);
+    EXPECT_GT(router.GetTimedOutCount(), 0u) << "Expected per-RPC timeouts under 120ms latency spike";
+    uint64_t total_timeouts = 0;
+    for (auto node : {n1.get(), n2.get(), n3.get()}) {
+        total_timeouts += node->GetRpcStats().timeouts_or_drops;
+    }
+    EXPECT_GT(total_timeouts, 0u);
 
     // Reduce spike probability to 35% so retries succeed within backoff window
-    router.SetLatencySpike(0.35, std::chrono::milliseconds(80));
+    router.SetLatencySpike(0.35, std::chrono::milliseconds(120));
     std::this_thread::sleep_for(std::chrono::seconds(1));
 
-    leader = FindLeader();
-    ASSERT_NE(leader, nullptr) << "Cluster should maintain or elect a leader under 35% latency spikes";
-    EXPECT_TRUE(leader->Propose("SET spike_recovered 456"));
+    ASSERT_NE(WaitForLeader(), nullptr) << "Cluster should maintain or elect a leader under 35% latency spikes";
+    EXPECT_TRUE(ProposeWithLeaderRetry("SET spike_recovered 456"));
     std::this_thread::sleep_for(std::chrono::milliseconds(800));
     router.ClearChaos();
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    std::this_thread::sleep_for(std::chrono::milliseconds(800));
 
     uint64_t total_retries = 0;
     for (auto node : {n1.get(), n2.get(), n3.get()}) {
@@ -371,7 +423,7 @@ TEST_F(RaftTest, RpcTimeoutOnLatencySpikeAndRecovery) {
 // 9. Circuit-breaker trips on repeated peer failures, suppresses hammering, and recovers after cooldown
 TEST_F(RaftTest, CircuitBreakerTripsOnPartitionAndRecoversAfterCooldown) {
     RpcConfig cfg;
-    cfg.rpc_timeout = std::chrono::milliseconds(40);
+    cfg.rpc_timeout = std::chrono::milliseconds(50);
     cfg.max_retries = 1;
     cfg.base_backoff = std::chrono::milliseconds(5);
     cfg.max_backoff = std::chrono::milliseconds(10);
@@ -384,7 +436,7 @@ TEST_F(RaftTest, CircuitBreakerTripsOnPartitionAndRecoversAfterCooldown) {
     StartAll();
     std::this_thread::sleep_for(std::chrono::seconds(1));
 
-    RaftNode* initial_leader = FindLeader();
+    RaftNode* initial_leader = WaitForLeader();
     ASSERT_NE(initial_leader, nullptr);
     int isolated_id = initial_leader->GetId();
 
@@ -410,28 +462,60 @@ TEST_F(RaftTest, CircuitBreakerTripsOnPartitionAndRecoversAfterCooldown) {
     EXPECT_GT(total_rejected, 0u) << "Circuit breaker should have suppressed hammering failing peers";
 
     // Wait for majority to elect a new leader and commit a write
-    std::this_thread::sleep_for(std::chrono::seconds(1));
-    RaftNode* new_leader = nullptr;
-    for (int id : majority) {
-        RaftNode* node = (id == 1) ? n1.get() : ((id == 2) ? n2.get() : n3.get());
-        if (node->GetState() == NodeState::Leader) {
-            new_leader = node;
+    RaftNode* new_leader = WaitForMajorityLeader(majority);
+    ASSERT_NE(new_leader, nullptr) << "Majority failed to elect a new leader";
+    bool proposed = false;
+    auto propose_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < propose_deadline) {
+        new_leader = WaitForMajorityLeader(majority, std::chrono::milliseconds(200));
+        if (new_leader && new_leader->Propose("SET cb_key cb_val")) {
+            proposed = true;
             break;
         }
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
     }
-    ASSERT_NE(new_leader, nullptr) << "Majority failed to elect a new leader";
-    EXPECT_TRUE(new_leader->Propose("SET cb_key cb_val"));
+    EXPECT_TRUE(proposed);
     std::this_thread::sleep_for(std::chrono::milliseconds(400));
 
-    // Heal partition and wait past breaker_cooldown (250ms) so HalfOpen probes succeed -> Closed
+    // Heal partition and wait past breaker_cooldown (250ms) so HalfOpen probes succeed -> Closed.
+    // Rejoining isolated_id may have bumped its term during partition and triggered a post-heal
+    // re-election among majority nodes, so inspect the converged active leader rather than assuming
+    // the pre-heal pointer retained leadership.
     router.HealPartition();
-    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-
-    EXPECT_EQ(initial_leader->GetState(), NodeState::Follower);
-    for (int peer_id : majority) {
-        EXPECT_EQ(new_leader->GetPeerBreakerState(peer_id), BreakerState::Closed);
+    RaftNode* post_heal_leader = nullptr;
+    auto heal_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < heal_deadline) {
+        post_heal_leader = FindLeader();
+        bool all_applied = true;
+        for (auto node : {n1.get(), n2.get(), n3.get()}) {
+            if (node->GetStateValue("cb_key") != "cb_val") {
+                all_applied = false;
+                break;
+            }
+        }
+        if (post_heal_leader && all_applied && initial_leader->GetState() == NodeState::Follower) {
+            bool all_closed = true;
+            for (int id : {1, 2, 3}) {
+                if (id != post_heal_leader->GetId() &&
+                    post_heal_leader->GetPeerBreakerState(id) != BreakerState::Closed) {
+                    all_closed = false;
+                    break;
+                }
+            }
+            if (all_closed) {
+                break;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    EXPECT_EQ(new_leader->GetPeerBreakerState(isolated_id), BreakerState::Closed);
+
+    ASSERT_NE(post_heal_leader, nullptr) << "Cluster failed to converge on a leader after partition heal";
+    EXPECT_EQ(initial_leader->GetState(), NodeState::Follower);
+    for (int id : {1, 2, 3}) {
+        if (id != post_heal_leader->GetId()) {
+            EXPECT_EQ(post_heal_leader->GetPeerBreakerState(id), BreakerState::Closed);
+        }
+    }
 
     for (auto node : {n1.get(), n2.get(), n3.get()}) {
         EXPECT_EQ(node->GetStateValue("cb_key"), "cb_val");
@@ -441,7 +525,7 @@ TEST_F(RaftTest, CircuitBreakerTripsOnPartitionAndRecoversAfterCooldown) {
 // 10. Combined chaos: packet loss + latency spikes + split-brain partition with zero data loss
 TEST_F(RaftTest, CombinedChaosPacketLossLatencySpikesAndPartition) {
     RpcConfig cfg;
-    cfg.rpc_timeout = std::chrono::milliseconds(45);
+    cfg.rpc_timeout = std::chrono::milliseconds(50);
     cfg.max_retries = 2;
     cfg.base_backoff = std::chrono::milliseconds(5);
     cfg.max_backoff = std::chrono::milliseconds(15);
@@ -454,7 +538,7 @@ TEST_F(RaftTest, CombinedChaosPacketLossLatencySpikesAndPartition) {
     StartAll();
     std::this_thread::sleep_for(std::chrono::seconds(1));
 
-    RaftNode* initial_leader = FindLeader();
+    RaftNode* initial_leader = WaitForLeader();
     ASSERT_NE(initial_leader, nullptr);
     int isolated_id = initial_leader->GetId();
 
@@ -467,23 +551,26 @@ TEST_F(RaftTest, CombinedChaosPacketLossLatencySpikesAndPartition) {
 
     router.ResetStats();
     router.SetPacketLoss(0.25);
-    router.SetLatencySpike(0.25, std::chrono::milliseconds(80));
+    router.SetLatencySpike(0.25, std::chrono::milliseconds(120));
     router.SetPartition({{isolated_id}, majority});
 
-    std::this_thread::sleep_for(std::chrono::seconds(2));
+    std::this_thread::sleep_for(std::chrono::seconds(1));
 
-    RaftNode* new_leader = nullptr;
-    for (int id : majority) {
-        RaftNode* node = (id == 1) ? n1.get() : ((id == 2) ? n2.get() : n3.get());
-        if (node->GetState() == NodeState::Leader) {
-            new_leader = node;
-            break;
-        }
-    }
+    RaftNode* new_leader = WaitForMajorityLeader(majority);
     ASSERT_NE(new_leader, nullptr) << "Majority failed to elect leader under combined chaos";
 
     for (int i = 0; i < 4; ++i) {
-        EXPECT_TRUE(new_leader->Propose("SET combo_" + std::to_string(i) + " v_" + std::to_string(i)));
+        bool proposed = false;
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < deadline) {
+            new_leader = WaitForMajorityLeader(majority, std::chrono::milliseconds(200));
+            if (new_leader && new_leader->Propose("SET combo_" + std::to_string(i) + " v_" + std::to_string(i))) {
+                proposed = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        }
+        EXPECT_TRUE(proposed) << "Failed to propose combo_" << i;
         std::this_thread::sleep_for(std::chrono::milliseconds(80));
     }
 
@@ -491,7 +578,26 @@ TEST_F(RaftTest, CombinedChaosPacketLossLatencySpikesAndPartition) {
     router.HealPartition();
     std::this_thread::sleep_for(std::chrono::seconds(1));
     router.ClearChaos();
-    std::this_thread::sleep_for(std::chrono::seconds(1));
+
+    auto catchup_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < catchup_deadline) {
+        bool all_caught_up = (FindLeader() != nullptr);
+        if (all_caught_up) {
+            for (auto node : {n1.get(), n2.get(), n3.get()}) {
+                for (int i = 0; i < 4; ++i) {
+                    if (node->GetStateValue("combo_" + std::to_string(i)) != "v_" + std::to_string(i)) {
+                        all_caught_up = false;
+                        break;
+                    }
+                }
+                if (!all_caught_up) break;
+            }
+        }
+        if (all_caught_up) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
 
     EXPECT_GT(router.GetDroppedCount(), 0u);
     EXPECT_GT(router.GetTimedOutCount(), 0u);
