@@ -36,3 +36,12 @@ cmake_install.cmake
 
 # Local Raft Persistent State Files (we do not want to push disk files to git)
 node_*_state.txt
+
+# Windows Performance Recorder / ETW / profiling temporary outputs
+*.etl
+*.etl.*
+*.perf.log
+traces/
+profiling/
+benchmarks/windows/*.etl
+benchmarks/windows/traces/

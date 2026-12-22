@@ -162,6 +162,8 @@ private:
     // Timer variables
     std::chrono::steady_clock::time_point last_heartbeat_time_;
     std::chrono::milliseconds election_timeout_;
+    bool election_active_ = false;
+    std::chrono::steady_clock::time_point election_start_time_{};
 
     // Command Dispatchers (inbound RPC serializer + outbound RPC thread pool)
     std::unique_ptr<CommandDispatcher> dispatcher_;

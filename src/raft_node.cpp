@@ -1,5 +1,6 @@
 #include "raft_node.h"
 #include "network_router.h"
+#include "raft_etw.h"
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -15,6 +16,15 @@ std::mt19937& BackoffRng() {
     thread_local std::mt19937 gen(std::random_device{}());
     return gen;
 }
+
+const char* StateToString(NodeState state) {
+    switch (state) {
+        case NodeState::Follower:  return "Follower";
+        case NodeState::Candidate: return "Candidate";
+        case NodeState::Leader:    return "Leader";
+    }
+    return "Unknown";
+}
 } // namespace
 
 RaftNode::RaftNode(int id, const std::vector<int>& peers, NetworkRouter* router)
@@ -23,6 +33,7 @@ RaftNode::RaftNode(int id, const std::vector<int>& peers, NetworkRouter* router)
       state_(NodeState::Follower),
       dispatcher_(std::make_unique<CommandDispatcher>(1)),
       rpc_pool_(std::make_unique<CommandDispatcher>(4)) {
+    EtwAcquire();
 
     // Add a dummy entry at log index 0 so that logs are 1-indexed (matches the paper!)
     log_.push_back({0, "DUMMY"});
@@ -50,6 +61,7 @@ RaftNode::~RaftNode() {
     if (dispatcher_) {
         dispatcher_->Stop();
     }
+    EtwRelease();
 }
 
 void RaftNode::Start() {
@@ -190,6 +202,9 @@ std::optional<RequestVoteReply> RaftNode::SendRequestVoteWithRetry(
         BreakerDecision decision = breaker->AllowRequest();
         if (decision == BreakerDecision::Rejected) {
             rpc_breaker_rejected_.fetch_add(1);
+            if (EtwIsEnabled(kEtwKwRpc)) {
+                EtwRpcResponseReceived(id_, peer, "RequestVote", args.term, 0, 0, "CircuitOpen");
+            }
             return std::nullopt;
         }
         is_probe = (decision == BreakerDecision::ProbeHalfOpen);
@@ -211,7 +226,16 @@ std::optional<RequestVoteReply> RaftNode::SendRequestVoteWithRetry(
             rpc_retries_.fetch_add(1);
         }
 
+        const bool etw_rpc = EtwIsEnabled(kEtwKwRpc);
+        auto t0 = etw_rpc ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         auto reply = router_->SendRequestVote(id_, peer, args, cfg.rpc_timeout);
+        if (etw_rpc) {
+            auto dur_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            EtwRpcResponseReceived(
+                id_, peer, "RequestVote", args.term, attempt + 1, dur_us,
+                reply.has_value() ? "OK" : "TimeoutOrDrop");
+        }
         if (reply.has_value()) {
             rpc_successes_.fetch_add(1);
             if (breaker) {
@@ -258,6 +282,11 @@ std::optional<AppendEntriesReply> RaftNode::SendAppendEntriesWithRetry(
         BreakerDecision decision = breaker->AllowRequest();
         if (decision == BreakerDecision::Rejected) {
             rpc_breaker_rejected_.fetch_add(1);
+            if (EtwIsEnabled(kEtwKwRpc)) {
+                EtwRpcResponseReceived(
+                    id_, peer, args.entries.empty() ? "Heartbeat" : "AppendEntries",
+                    args.term, 0, 0, "CircuitOpen");
+            }
             return std::nullopt;
         }
         is_probe = (decision == BreakerDecision::ProbeHalfOpen);
@@ -279,7 +308,17 @@ std::optional<AppendEntriesReply> RaftNode::SendAppendEntriesWithRetry(
             rpc_retries_.fetch_add(1);
         }
 
+        const bool etw_rpc = EtwIsEnabled(kEtwKwRpc);
+        auto t0 = etw_rpc ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         auto reply = router_->SendAppendEntries(id_, peer, args, cfg.rpc_timeout);
+        if (etw_rpc) {
+            auto dur_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            EtwRpcResponseReceived(
+                id_, peer, args.entries.empty() ? "Heartbeat" : "AppendEntries",
+                args.term, attempt + 1, dur_us,
+                reply.has_value() ? "OK" : "TimeoutOrDrop");
+        }
         if (reply.has_value()) {
             rpc_successes_.fetch_add(1);
             if (breaker) {
@@ -327,6 +366,8 @@ bool RaftNode::Propose(const std::string& command) {
 
 // Client reads a state value (Read Index Optimization)
 std::optional<std::string> RaftNode::Read(const std::string& key) {
+    const bool etw_read = EtwIsEnabled(kEtwKwRpc | kEtwKwState);
+    auto read_t0 = etw_read ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     int term = 0;
     int readIndex = 0;
     int votes_needed = 0;
@@ -412,6 +453,11 @@ std::optional<std::string> RaftNode::Read(const std::string& key) {
         });
         cancelled->store(true);
         if (!*done) {
+            if (etw_read) {
+                auto dur_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - read_t0).count();
+                EtwReadIndexCompleted(id_, term, readIndex, dur_us, false);
+            }
             std::cout << "[Node " << id_ << " - LEADER] Read Index failed: Heartbeat quorum timeout!" << std::endl;
             return std::nullopt; // Failed to confirm leadership in time
         }
@@ -422,9 +468,19 @@ std::optional<std::string> RaftNode::Read(const std::string& key) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (!running_.load() || state_ != NodeState::Leader || current_term_ != term) {
+                if (etw_read) {
+                    auto dur_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - read_t0).count();
+                    EtwReadIndexCompleted(id_, term, readIndex, dur_us, false);
+                }
                 return std::nullopt;
             }
             if (last_applied_ >= readIndex) {
+                if (etw_read) {
+                    auto dur_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - read_t0).count();
+                    EtwReadIndexCompleted(id_, term, readIndex, dur_us, true);
+                }
                 auto it = state_machine_.find(key);
                 if (it != state_machine_.end()) {
                     return it->second;
@@ -480,29 +536,49 @@ std::string RaftNode::GetStateValue(const std::string& key) const {
 }
 
 void RaftNode::TransitionToFollower(int term) {
+    NodeState prev_state = state_;
+    if (election_active_) {
+        if (EtwIsEnabled(kEtwKwElection)) {
+            auto dur_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - election_start_time_).count();
+            EtwLeaderElectionCompleted(id_, current_term_, false, 0, dur_us);
+        }
+        election_active_ = false;
+    }
     state_ = NodeState::Follower;
     current_term_ = term;
     voted_for_ = -1;
     atomic_state_.store(state_);
     atomic_term_.store(current_term_);
+    if (prev_state != state_ && EtwIsEnabled(kEtwKwState)) {
+        EtwNodeStateTransition(id_, StateToString(prev_state), StateToString(state_), current_term_);
+    }
     Persist();
     std::cout << "[Node " << id_ << "] Transformed to Follower, Term: " << current_term_ << std::endl;
 }
 
 void RaftNode::TransitionToCandidate() {
+    NodeState prev_state = state_;
     state_ = NodeState::Candidate;
     current_term_++;
     voted_for_ = id_;
     atomic_state_.store(state_);
     atomic_term_.store(current_term_);
+    if (EtwIsEnabled(kEtwKwState)) {
+        EtwNodeStateTransition(id_, StateToString(prev_state), StateToString(state_), current_term_);
+    }
     Persist();
     ResetElectionTimeout();
     std::cout << "[Node " << id_ << "] Transformed to Candidate, Term: " << current_term_ << std::endl;
 }
 
 void RaftNode::TransitionToLeader() {
+    NodeState prev_state = state_;
     state_ = NodeState::Leader;
     atomic_state_.store(state_);
+    if (prev_state != state_ && EtwIsEnabled(kEtwKwState)) {
+        EtwNodeStateTransition(id_, StateToString(prev_state), StateToString(state_), current_term_);
+    }
     std::cout << "[Node " << id_ << "] Transformed to LEADER, Term: " << current_term_ << std::endl;
 
     for (int peer : peers_) {
@@ -548,6 +624,12 @@ void RaftNode::StartElection() {
     int lastLogIndex = static_cast<int>(log_.size()) - 1;
     int lastLogTerm = log_[lastLogIndex].term;
 
+    election_active_ = true;
+    election_start_time_ = std::chrono::steady_clock::now();
+    if (EtwIsEnabled(kEtwKwElection)) {
+        EtwLeaderElectionStarted(id_, term, lastLogIndex, lastLogTerm);
+    }
+
     auto votes_received = std::make_shared<int>(1);
     auto votes_needed = static_cast<int>(peers_.size() + 1) / 2 + 1;
 
@@ -582,6 +664,12 @@ void RaftNode::StartElection() {
                         if (reply->voteGranted) {
                             (*votes_received)++;
                             if (*votes_received >= votes_needed) {
+                                if (election_active_ && EtwIsEnabled(kEtwKwElection)) {
+                                    auto dur_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                        std::chrono::steady_clock::now() - election_start_time_).count();
+                                    EtwLeaderElectionCompleted(id_, current_term_, true, *votes_received, dur_us);
+                                }
+                                election_active_ = false;
                                 TransitionToLeader();
                                 SendHeartbeats();
                             }
@@ -634,7 +722,15 @@ void RaftNode::ReplicateLogs() {
         args.leaderCommit = commitIndex;
 
         rpc_pool_->Submit(std::make_unique<OutboundRpcCommand>(
-            [this, peer, term, prevLogIndex, args]() {
+            [this, peer, term, prevLogIndex, commitIndex, args]() {
+                const int entry_count = static_cast<int>(args.entries.size());
+                const bool is_heartbeat = (entry_count == 0);
+                const bool etw_rep = EtwIsEnabled(kEtwKwReplication | kEtwKwRpc);
+                if (etw_rep && !is_heartbeat) {
+                    EtwLogReplicationStarted(id_, peer, term, prevLogIndex, entry_count);
+                }
+                auto t0 = etw_rep ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
                 auto reply = SendAppendEntriesWithRetry(
                     peer,
                     args,
@@ -643,6 +739,20 @@ void RaftNode::ReplicateLogs() {
                                atomic_state_.load() == NodeState::Leader &&
                                atomic_term_.load() == term;
                     });
+
+                if (etw_rep) {
+                    auto dur_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - t0).count();
+                    const bool ok = reply.has_value() && reply->success;
+                    if (is_heartbeat) {
+                        EtwHeartbeatSent(id_, peer, term, commitIndex, dur_us, ok);
+                    } else {
+                        EtwLogReplicationCompleted(
+                            id_, peer, term,
+                            reply.has_value() ? reply->matchIndex : -1,
+                            entry_count, dur_us, ok);
+                    }
+                }
 
                 if (reply.has_value()) {
                     std::lock_guard<std::mutex> lock(mutex_);
@@ -719,15 +829,30 @@ void RaftNode::RunApplyLoop() {
 }
 
 void RaftNode::Persist() {
+    const bool etw_persist = EtwIsEnabled(kEtwKwPersistence);
+    const int log_count = static_cast<int>(log_.size() - 1);
+    auto t0 = etw_persist ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (etw_persist) {
+        EtwLogPersistenceStarted(id_, current_term_, log_count);
+    }
+
     std::string filename = "node_" + std::to_string(id_) + "_state.txt";
     std::ofstream out(filename, std::ios::trunc);
+    bool ok = false;
     if (out.is_open()) {
         out << current_term_ << " " << voted_for_ << "\n";
         out << (log_.size() - 1) << "\n";
         for (size_t i = 1; i < log_.size(); ++i) {
             out << log_[i].term << " " << log_[i].command << "\n";
         }
+        ok = out.good();
         out.close();
+    }
+
+    if (etw_persist) {
+        auto dur_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        EtwLogPersistenceCompleted(id_, current_term_, log_count, dur_us, ok);
     }
 }
 
@@ -854,17 +979,30 @@ std::optional<AppendEntriesReply> RaftNode::HandleAppendEntriesWithTimeout(
 
 // --- Internal RPC processing ---
 RequestVoteReply RaftNode::ProcessRequestVote(const RequestVoteArgs& args) {
+    const bool etw_rpc = EtwIsEnabled(kEtwKwRpc);
+    auto t0 = etw_rpc ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
     std::lock_guard<std::mutex> lock(mutex_);
     RequestVoteReply reply;
     reply.voteGranted = false;
 
     if (!running_.load()) {
         reply.term = current_term_;
+        if (etw_rpc) {
+            auto dur_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            EtwRpcRequestProcessed(id_, "RequestVote", args.term, dur_us, false);
+        }
         return reply;
     }
 
     if (args.term < current_term_) {
         reply.term = current_term_;
+        if (etw_rpc) {
+            auto dur_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            EtwRpcRequestProcessed(id_, "RequestVote", args.term, dur_us, false);
+        }
         return reply;
     }
 
@@ -891,23 +1029,47 @@ RequestVoteReply RaftNode::ProcessRequestVote(const RequestVoteArgs& args) {
     }
 
     reply.term = current_term_;
+    if (etw_rpc) {
+        auto dur_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        EtwRpcRequestProcessed(id_, "RequestVote", args.term, dur_us, reply.voteGranted);
+    }
     return reply;
 }
 
 AppendEntriesReply RaftNode::ProcessAppendEntries(const AppendEntriesArgs& args) {
+    const bool etw_rpc = EtwIsEnabled(kEtwKwRpc | kEtwKwReplication);
+    const bool is_heartbeat = args.entries.empty();
+    auto t0 = etw_rpc ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
     std::lock_guard<std::mutex> lock(mutex_);
     AppendEntriesReply reply;
     reply.success = false;
 
+    auto emit_etw = [&](bool ok) {
+        if (!etw_rpc) {
+            return;
+        }
+        auto dur_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        const char* rpc_name = is_heartbeat ? "Heartbeat" : "AppendEntries";
+        EtwRpcRequestProcessed(id_, rpc_name, args.term, dur_us, ok);
+        if (is_heartbeat) {
+            EtwHeartbeatReceived(id_, args.leaderId, args.term, args.leaderCommit, dur_us, ok);
+        }
+    };
+
     if (!running_.load()) {
         reply.term = current_term_;
         reply.matchIndex = static_cast<int>(log_.size()) - 1;
+        emit_etw(false);
         return reply;
     }
 
     if (args.term < current_term_) {
         reply.term = current_term_;
         reply.matchIndex = static_cast<int>(log_.size()) - 1;
+        emit_etw(false);
         return reply;
     }
 
@@ -919,12 +1081,14 @@ AppendEntriesReply RaftNode::ProcessAppendEntries(const AppendEntriesArgs& args)
     if (args.prevLogIndex >= static_cast<int>(log_.size())) {
         reply.term = current_term_;
         reply.matchIndex = static_cast<int>(log_.size()) - 1;
+        emit_etw(false);
         return reply;
     }
 
     if (log_[args.prevLogIndex].term != args.prevLogTerm) {
         reply.term = current_term_;
         reply.matchIndex = args.prevLogIndex - 1;
+        emit_etw(false);
         return reply;
     }
 
@@ -962,6 +1126,7 @@ AppendEntriesReply RaftNode::ProcessAppendEntries(const AppendEntriesArgs& args)
     reply.success = true;
     reply.term = current_term_;
     reply.matchIndex = static_cast<int>(log_.size()) - 1;
+    emit_etw(true);
     return reply;
 }
 

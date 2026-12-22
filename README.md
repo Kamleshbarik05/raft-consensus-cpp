@@ -69,27 +69,73 @@ ReadIndex optimizes this by avoiding log writes:
 
 ### Step-by-Step Compilation
 
-1.  Configure CMake:
-    ```bash
-    cmake -B build -S .
-    ```
+#### Windows (PowerShell + MSVC / Visual Studio Build Tools)
+```powershell
+# Build Release (with Windows ETW TraceLogging enabled)
+.\scripts\windows\build.ps1 -Configuration Release
 
-2.  Build All Targets (Engine, Benchmark, and GTest Suite):
-    ```bash
-    cmake --build build
-    ```
+# Or build Debug
+.\scripts\windows\build.ps1 -Configuration Debug
+
+# Or using CMake directly:
+cmake -B build -S . -DRAFT_ENABLE_ETW=ON
+cmake --build build --config Release
+```
+
+#### Linux (GCC / Clang)
+```bash
+cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+./build/raft_test
+./build/raft_benchmark
+```
 
 ### Run Google Test Suite
-Verify cluster correctness and chaos safety invariants:
-```bash
-.\build\Debug\raft_test.exe
+Verify cluster correctness and chaos safety invariants (10 test cases):
+```powershell
+.\build\Release\raft_test.exe
 ```
 
-### Run Performance Benchmark
-Run performance benchmarks measuring throughput and convergence:
-```bash
-.\build\Debug\raft_benchmark.exe
+### Run Performance Benchmark & Workloads
+Run default benchmark or targeted reproducible workloads:
+```powershell
+.\build\Release\raft_benchmark.exe
+.\scripts\windows\run-cluster.ps1 -Configuration Release -Workload all -DurationSec 5 -Trials 10
 ```
+
+---
+
+### Windows Performance Analyzer / ETW
+
+The engine includes lightweight **Windows TraceLogging (ETW)** instrumentation (`RaftConsensusEngine`, GUID `{7A3B9C4E-2D1F-4E8A-9C5B-6D4E2F1A8B30}`, zero-cost no-op on Linux) alongside **Windows Performance Recorder (WPR)** automation scripts in [scripts/windows/](file:///d:/Raft_project/scripts/windows/) and a custom WPR profile in [benchmarks/windows/raft-etw.wprp](file:///d:/Raft_project/benchmarks/windows/raft-etw.wprp).
+
+#### Automated Profiling Workflow (Administrator PowerShell)
+```powershell
+# Builds Release, starts WPR (GeneralProfile + FileIO + RaftConsensusEngine ETW), runs workloads, and saves ETL
+.\scripts\windows\profile-raft.ps1 -Configuration Release -Workload all -DurationSec 5 -Trials 10
+```
+
+#### Manual WPR Workflow (Administrator PowerShell)
+```powershell
+.\scripts\windows\start-trace.ps1 -Profile Full
+.\scripts\windows\run-cluster.ps1 -Configuration Release -Workload concurrent -DurationSec 10
+.\scripts\windows\stop-trace.ps1 -OutputPath raft-performance.etl
+```
+Or using raw `wpr.exe` commands:
+```powershell
+wpr -start GeneralProfile -start FileIO -start .\benchmarks\windows\raft-etw.wprp!RaftConsensus.Verbose -filemode
+.\build\Release\raft_benchmark.exe --workload all
+wpr -stop raft-performance.etl
+```
+
+Open the resulting `.etl` trace in **Windows Performance Analyzer (WPA)** (`wpa raft-performance.etl`) to inspect CPU (Precise & Sampled), Disk I/O, File I/O, Memory Working Set, and `RaftConsensusEngine` events under **System Activity -> Generic Events**. See [docs/windows-performance-profiling.md](file:///d:/Raft_project/docs/windows-performance-profiling.md) for the complete guide.
+
+#### Skills: Windows Performance Analyzer / ETW
+- **Build & Profile on Windows**: Build multi-config (`Release` / `Debug`) C++17 Raft targets with MSVC/CMake and automate reproducible multi-node workloads (3-node, 5-node, election, heartbeat, replication, concurrent clients, follower failure/recovery).
+- **Capture ETW Traces**: Record system-level and application-level `TraceLogging` ETW traces (`RaftConsensusEngine`) using WPR profiles (`GeneralProfile`, `FileIO`, `Network`, and `raft-etw.wprp`).
+- **Analyze System & RPC Activity**: Inspect CPU Usage (Precise and Sampled), Disk I/O, File I/O (`FileIO` profile), Working Set memory, and RPC timing/drops via `RaftConsensusEngine` ETW events (noting that in-process `NetworkRouter` RPCs do not emit kernel `Microsoft-Windows-TCPIP` traffic).
+- **Correlate Raft Events with OS Telemetry**: Align `LeaderElection*`, `LogReplication*`, `LogPersistence*`, `Heartbeat*`, `NodeStateTransition`, `ReadIndexCompleted`, and `Rpc*` ETW events against OS thread scheduling and file flush stalls in WPA.
+- **Identify Performance Bottlenecks**: Diagnose synchronous WAL rewrite latency (`Persist()`), split-vote election delays, lock/queue contention in `CommandDispatcher`, and circuit-breaker cooldown impacts.
 
 ---
 

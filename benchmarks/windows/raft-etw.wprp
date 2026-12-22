@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WindowsPerformanceRecorder Version="1.0" Author="RaftConsensus" Team="Systems" Comments="ETW TraceLogging Profile for RaftConsensusEngine">
+  <Profiles>
+    <EventCollector Id="EventCollector_RaftConsensus" Name="RaftConsensus Event Collector">
+      <BufferSize Value="1024"/>
+      <Buffers Value="32"/>
+    </EventCollector>
+
+    <!-- Matches TRACELOGGING_DEFINE_PROVIDER in src/raft_etw.cpp -->
+    <EventProvider Id="EventProvider_RaftConsensusEngine" Name="7A3B9C4E-2D1F-4E8A-9C5B-6D4E2F1A8B30" Level="5">
+      <Keywords>
+        <Keyword Value="0x3F"/>
+      </Keywords>
+    </EventProvider>
+
+    <Profile Id="RaftConsensus.Verbose.File"
+             Name="RaftConsensus"
+             Description="Captures RaftConsensusEngine application TraceLogging ETW events to an ETL file"
+             LoggingMode="File"
+             DetailLevel="Verbose">
+      <Collectors>
+        <EventCollectorId Value="EventCollector_RaftConsensus">
+          <EventProviders>
+            <EventProviderId Value="EventProvider_RaftConsensusEngine"/>
+          </EventProviders>
+        </EventCollectorId>
+      </Collectors>
+    </Profile>
+
+    <Profile Id="RaftConsensus.Verbose.Memory"
+             Name="RaftConsensus"
+             Description="Captures RaftConsensusEngine application TraceLogging ETW events in memory"
+             LoggingMode="Memory"
+             DetailLevel="Verbose"
+             Base="RaftConsensus.Verbose.File"/>
+  </Profiles>
+</WindowsPerformanceRecorder>
